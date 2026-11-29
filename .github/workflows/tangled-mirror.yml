@@ -1,0 +1,88 @@
+# Mirrors a repository's branches and tags to its Tangled repo, so Tangled matches GitHub after every merge and tag.
+#
+# Call it from the repository's own workflow:
+#
+#   name: Mirror to Tangled
+#   on:
+#     push:
+#       branches: [main]
+#       tags: ['*']
+#     workflow_dispatch:
+#   jobs:
+#     mirror:
+#       uses: socialdept/.github/.github/workflows/tangled-mirror.yml@main
+#       with:
+#         repo-did: did:plc:...
+#       secrets: inherit
+#
+# repo-did is the Tangled repo's DID, the repoDid of its sh.tangled.repo record. The push uses TANGLED_SSH_KEY, an org
+# secret holding the private half of the key on the socialde.pt Tangled account. Pull request refs never go to Tangled.
+
+name: Mirror to Tangled
+
+on:
+  workflow_call:
+    inputs:
+      repo-did:
+        description: The Tangled repo's DID.
+        required: true
+        type: string
+    secrets:
+      TANGLED_SSH_KEY:
+        required: true
+
+permissions:
+  contents: read
+
+# Pushes to one repository run one at a time, in order, so a quick second merge cannot be overtaken by the first.
+concurrency:
+  group: tangled-mirror-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  # Tangled's SSH host key, pinned so a push can only go to Tangled.
+  # ED25519 SHA256:fLyp6ivr5HqmGI8yJiPYstTiJa2AXF/RAa9kF/ur1xo
+  TANGLED_HOST_KEY: tangled.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAII2UShEm/FFPmYZUizaPnIqOJuynoCQpcLhl5PPHd02n
+
+jobs:
+  mirror:
+    name: Mirror to Tangled
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check the repo DID
+        env:
+          REPO_DID: ${{ inputs.repo-did }}
+        run: |
+          if ! [[ "$REPO_DID" =~ ^did:(plc:[a-z2-7]{24}|web:[A-Za-z0-9.:-]+)$ ]]; then
+            echo "::error::repo-did must be a did:plc or did:web, got \"$REPO_DID\"."
+            exit 1
+          fi
+
+      - name: Clone every branch and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+        run: git clone --bare "https://x-access-token:${GH_TOKEN}@github.com/${REPOSITORY}.git" repo.git
+
+      - name: Set up the key
+        env:
+          TANGLED_SSH_KEY: ${{ secrets.TANGLED_SSH_KEY }}
+        run: |
+          install -m 700 -d "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$TANGLED_SSH_KEY" > "$RUNNER_TEMP/ssh/key"
+          chmod 600 "$RUNNER_TEMP/ssh/key"
+          printf '%s\n' "$TANGLED_HOST_KEY" > "$RUNNER_TEMP/ssh/known_hosts"
+
+      - name: Push to Tangled
+        working-directory: repo.git
+        env:
+          REPO_DID: ${{ inputs.repo-did }}
+        run: |
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/ssh/key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts"
+          git push --force "git@tangled.org:${REPO_DID}" 'refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*'
+
+      - name: Remove the key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ssh"
